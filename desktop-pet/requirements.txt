@@ -1,0 +1,9 @@
+numpy>=1.26,<2.5
+opencc-python-reimplemented>=0.1.7,<0.2
+pillow>=10.1,<14
+psutil>=5.9,<8; sys_platform == "win32"
+pykakasi>=2.3,<3
+pycaw>=20260927; sys_platform == "win32"
+winrt-Windows.Media>=4!10.0.28000.2957,<5!0; sys_platform == "win32"
+winrt-Windows.Media.Control>=4!10.0.28000.2957,<5!0; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=4!10.0.28000.2957,<5!0; sys_platform == "win32"
