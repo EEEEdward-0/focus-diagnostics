@@ -482,7 +482,7 @@ class Lyrics:
     def load(self, key, refresh=False):
         title, artist, album, duration, online = key
         entries, translation = (), ()
-        status = "未找到同步歌词"
+        status = "未找到同步歌词" if online else "暂无本地歌词 · 联网查询未开启"
         try:
             entries, _ = local_yrc(lyric_path(artist, title, ".yrc"), duration)
             path = lyric_path(artist, title, ".lrc")
