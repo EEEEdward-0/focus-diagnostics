@@ -18,3 +18,5 @@ lyrics-layout.txt
 build/
 dist/
 /DesktopPet.spec
+/windows-notifications.flag
+/lyrics-karaoke.flag

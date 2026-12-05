@@ -1,5 +1,7 @@
 """读取本地同步歌词，并在用户启用时查询在线来源。"""
 
+import ast
+import base64
 import json
 import re
 import sqlite3
@@ -10,7 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
+from html import unescape
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from statistics import median
 from threading import Thread
 from urllib.error import HTTPError
@@ -276,35 +280,198 @@ def netease_candidates(track):
     return candidates
 
 
+def provider_payload(url, referer, **parameters):
+    request = Request(f"{url}?{urlencode(parameters)}",
+                      headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
+    with urlopen(request, timeout=3.5) as response:
+        payload = response.read(512_001)
+    if len(payload) > 512_000:
+        raise ValueError("Lyric provider response exceeds size limit")
+    return payload
+
+
+def qq_candidates(track):
+    referer = "https://y.qq.com/"
+    query = f"{track.title} {track.artists[0]}"
+    result = json.loads(provider_payload(
+        "https://i.y.qq.com/soso/fcgi-bin/search_for_qq_cp", referer,
+        p=1, n=12, w=query, format="json", ct=24, aggr=1, cr=1, needNewCode=0,
+    ))
+    if result.get("code") != 0:
+        raise ValueError("QQ Music search failed")
+    matches = {}
+    for row in (result.get("data", {}).get("song") or {}).get("list") or []:
+        for item in (row, *(row.get("grp") or [])):
+            title = unescape(item.get("songname") or "")
+            artist = " & ".join(unescape(singer["name"]) for singer in item.get("singer", []))
+            album = unescape(item.get("albumname") or "")
+            duration = float(item.get("interval") or 0)
+            score = track.score(Track(title, (artist,), album, duration), allow_localized_credit=True)
+            if score is not None and item.get("songmid"):
+                matches[item["songmid"]] = score
+
+    candidates = []
+    for song_id, score in sorted(matches.items(), key=lambda item: item[1], reverse=True)[:2]:
+        try:
+            row = json.loads(provider_payload(
+                "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg", referer,
+                songmid=song_id, format="json", nobase64=0,
+            ))
+            original = parse_lrc(base64.b64decode(row.get("lyric") or "").decode("utf-8-sig"))
+            translation = parse_lrc(base64.b64decode(row.get("trans") or "").decode("utf-8-sig"))
+        except (OSError, ValueError):
+            if candidates:
+                break
+            raise
+        if original or translation:
+            candidates.append((score, original, translation, {}))
+    return candidates
+
+
+def kuwo_candidates(track):
+    referer = "https://www.kuwo.cn/"
+    payload = provider_payload(
+        "https://search.kuwo.cn/r.s", referer,
+        all=track.title, ft="music", client="kt", pn=0, rn=24, rformat="json", encoding="utf8",
+    )
+    try:
+        result = json.loads(payload)
+    except ValueError:
+        # 这个接口也会返回带单引号的对象字面量。
+        try:
+            result = ast.literal_eval(payload.decode("utf-8"))
+        except (SyntaxError, ValueError, RecursionError) as error:
+            raise ValueError("Invalid Kuwo search response") from error
+    matches = {}
+    for item in result.get("abslist") or []:
+        title = unescape(item.get("SONGNAME") or "")
+        artist = unescape(item.get("ARTIST") or "").replace('\\u0026', "&")
+        artist = " & ".join(part.strip() for part in artist.split("&"))
+        album = unescape(item.get("ALBUM") or "")
+        duration = float(item.get("DURATION") or 0)
+        score = track.score(Track(title, (artist,), album, duration), allow_localized_credit=True)
+        song_id = (item.get("MUSICRID") or "").removeprefix("MUSIC_")
+        if score is not None and song_id.isdecimal():
+            matches[song_id] = score
+
+    candidates = []
+    for song_id, score in sorted(matches.items(), key=lambda item: item[1], reverse=True)[:2]:
+        try:
+            result = json.loads(provider_payload(
+                "https://m.kuwo.cn/newh5/singles/songinfoandlrc", referer, musicId=song_id))
+        except (OSError, ValueError):
+            if candidates:
+                break
+            raise
+        rows = (result.get("data") or {}).get("lrclist") or []
+        entries = tuple(sorted((float(row["time"]), row["lineLyric"]) for row in rows))
+        if entries:
+            candidates.append((score, entries, (), {}))
+    return candidates
+
+
+def timeline_fingerprints(entries, duration):
+    stamps = {}
+    sung_lines = 0
+    outside = 0
+    for stamp, text in entries:
+        key = normalized(text)
+        if not key:
+            continue
+        sung_lines += 1
+        if not -1.0 <= stamp <= duration + 5:
+            outside += 1
+            continue
+        if len(key) >= 3:
+            stamps.setdefault(key, []).append(stamp)
+    if not sung_lines or outside > max(1, sung_lines // 8):
+        return None
+    if sung_lines == 1 and outside:
+        return None
+    # Repeated choruses can't identify a unique corresponding timestamp.
+    return {key: times[0] for key, times in stamps.items() if len(times) == 1}
+
+
+def timeline_agreement(first, second):
+    shared = first.keys() & second.keys()
+    if len(shared) < 4 or len(shared) * 2 < min(len(first), len(second)):
+        return 0
+    delays = [abs(first[key] - second[key]) for key in shared]
+    if median(delays) <= 0.85 and sum(delay <= 1.45 for delay in delays) * 4 >= len(delays) * 3:
+        return 1
+    return -1 if median(delays) > 2.0 else 0
+
+
 @lru_cache(maxsize=48)
 def online_lyrics(title, artist, album, duration):
     track = Track(title, (artist,), album, duration)
     last_error = None
-    responded = False
-    candidates = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        queries = [pool.submit(provider, track) for provider in (lrclib_candidates, netease_candidates)]
-        for query in queries:
+    sourced = []
+    providers = lrclib_candidates, netease_candidates, qq_candidates, kuwo_candidates
+    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+        queries = [pool.submit(provider, track) for provider in providers]
+        for source, query in enumerate(queries):
             try:
-                candidates.extend(query.result())
+                sourced.extend((source, candidate) for candidate in query.result())
             except (OSError, ValueError, KeyError, TypeError) as error:
                 last_error = error
                 continue
-            responded = True
-    best = max((entry for entry in candidates if entry[1]), default=None,
-               key=lambda item: (item[0][0], bool(item[3]), bool(item[2]), item[0][1],
-                                 sum(bool(line) for _, line in item[1])))
+    valid = []
+    translations = []
+    for source, candidate in sourced:
+        score, entries, translation, _ = candidate
+        if not entries:
+            if translation:
+                translations.append(candidate)
+            continue
+        fingerprint = timeline_fingerprints(entries, duration)
+        if fingerprint is not None:
+            valid.append((source, candidate, fingerprint))
+
+    def confidence(item):
+        source, candidate, fingerprint = item
+        score, entries, translation, timings = candidate
+        evidence = [
+            timeline_agreement(fingerprint, other)
+            for other_source, other_candidate, other in valid
+            if other_source != source and abs(other_candidate[0][1] - score[1]) <= 2.0
+        ]
+        corroborated = 1 in evidence
+        disputed = -1 in evidence and not corroborated
+        # 曲长允许有小幅舍入误差。逐字格式和译文只作为最后的取舍。
+        return (score[0], score[1] >= -1.5, corroborated, not disputed,
+                score[1], bool(timings), bool(translation), len(entries))
+
+    best = max(valid, default=None, key=confidence)
     if best is not None:
-        _, original, translation, timings = best
-        translation = merge_translations(original, translation, candidates)
+        _, (_, original, translation, _), _ = best
+        timings = {}
+        for option in sorted(valid, key=confidence, reverse=True):
+            _, (score, entries, _, word_times), _ = option
+            if not word_times or score[0] != 1 or score[1] < -1.5 or not confidence(option)[2]:
+                continue
+            by_text = {}
+            for stamp, text in entries:
+                if stamp in word_times:
+                    by_text.setdefault(text, []).append(stamp)
+            for index, (stamp, text) in enumerate(original):
+                nearest = min(by_text.get(text, ()), key=lambda value: abs(stamp - value), default=None)
+                if nearest is None or abs(stamp - nearest) > 0.75:
+                    continue
+                end = original[index + 1][0] if index + 1 < len(original) else duration
+                candidate_times = word_times[nearest]
+                if timed_lyric_frontier(candidate_times, stamp, stamp, end, text) is not None:
+                    timings.setdefault(stamp, candidate_times)
+        translation = merge_translations(original, translation,
+                                         [candidate for _, candidate, _ in valid] + translations)
         return original, translation, timings
-    if not responded and last_error is not None:
-        raise OSError("All lyric sources failed") from last_error
+    if last_error is not None:
+        raise OSError("Lyric lookup incomplete") from last_error
     return (), (), {}
 
 
 def cached_online_lyrics(title, artist, album, duration, refresh):
-    key = json.dumps((3, title, artist, album, duration), ensure_ascii=False)
+    key = json.dumps((7, title, artist, album, duration), ensure_ascii=False)
     if not refresh and LYRIC_CACHE.is_file():
         try:
             with closing(sqlite3.connect(LYRIC_CACHE)) as cache:
@@ -411,15 +578,42 @@ def romanize_japanese(text):
                     if part["hepburn"].strip())
 
 
+def timed_lyric_frontier(words, position, line_start, line_end, text):
+    if not words:
+        return None
+    last_time, last_end = line_start - 0.25, 0
+    for start, end, left, right in words:
+        if not (last_time <= start < end <= line_end + 0.35 and last_end <= left < right <= len(text)):
+            return None
+        if any(character.isalnum() for character in text[last_end:left]):
+            return None
+        last_time, last_end = end - 0.06, right
+    if any(character.isalnum() for character in text[last_end:]):
+        return None
+    frontier = 0.0
+    for start, end, left, right in words:
+        if position < start:
+            break
+        if position < end:
+            return left + (right - left) * (position - start) / (end - start)
+        frontier = right
+    return frontier
+
+
 class Lyrics:
     def __init__(self):
-        self.key = self.worker = self.result = None
+        self.key = self.result = None
+        self.pending = {}
+        self.retry_at = 0.0
+        self.local_checked = None
+        self.completed = SimpleQueue()
         self.refresh_key = None
         self.yrc_watch = None
         self.japanese_lines = None
         self.yrc_check_at = 0.0
         self.showing_line = False
         self.progress = 0.0
+        self.highlight = None
 
     def refresh(self, song, online):
         if song is not None and song.title and song.duration > 0:
@@ -428,6 +622,7 @@ class Lyrics:
     def read(self, song, now, enabled, online, annotation="translation"):
         self.showing_line = False
         self.progress = 0.0
+        self.highlight = None
         if not enabled or song is None or not song.title:
             self.key = None
             return "", ""
@@ -440,23 +635,43 @@ class Lyrics:
             except OSError:
                 revision = None
             if self.yrc_watch is not None and self.yrc_watch[0] == key and revision != self.yrc_watch[1]:
-                self.result = self.key = None
+                self.result = self.key = self.local_checked = None
             self.yrc_watch = key, revision
             self.yrc_check_at = now + 1
         position = song.position_at(now)
         if self.refresh_key is not None and self.refresh_key != key:
             self.refresh_key = None
         refresh = self.refresh_key == key
-        if (key != self.key or refresh) and (self.worker is None or not self.worker.is_alive()):
-            self.key = key
+        while True:
+            try:
+                completed = self.completed.get_nowait()
+            except Empty:
+                break
+            completed_key = completed[0]
+            self.pending.pop(completed_key, None)
+            if completed_key == key and not refresh:
+                self.key = key
+                self.result = completed
+                self.retry_at = now + 12
+        missing = self.result is None or self.result[0] != key
+        retry = not missing and self.result[3] == "歌词查询失败" and now >= self.retry_at
+        if missing and key not in self.pending and len(self.pending) >= 2 and self.local_checked != key:
+            self.local_checked = key
+            local = self.load(key, local_only=True)
+            if local[1]:
+                self.result = local
+                missing = False
+        if (missing or refresh or retry) and key not in self.pending and len(self.pending) < 2:
             if refresh:
                 self.result = self.refresh_key = None
-            self.worker = Thread(target=self.load, args=(key, refresh), daemon=True)
-            self.worker.start()
+            job = Thread(target=self.lookup, args=(key, refresh), name="lyric-lookup", daemon=True)
+            self.pending[key] = job
+            job.start()
         result = self.result
         if self.refresh_key == key or result is None or result[0] != key:
             return ("正在查找同步歌词…" if online else ""), ""
-        times, lines, status = result[1:]
+        self.key = key
+        times, lines, status, timings = result[1:]
         if not times:
             return status, ""
         index = bisect_right(times, position) - 1
@@ -467,6 +682,7 @@ class Lyrics:
             return "", ""
         self.showing_line = True
         original, translation = lines[index]
+        self.highlight = timed_lyric_frontier(timings.get(times[index]), position, times[index], end, original)
         if annotation == "romaji":
             translation = self.romanization(original)
         return original, translation if annotation != "off" else ""
@@ -479,25 +695,32 @@ class Lyrics:
             self.japanese_lines = lines, any(KANA.search(text) for text, _ in lines)
         return romanize_japanese(original) if self.japanese_lines[1] else ""
 
-    def load(self, key, refresh=False):
+    def lookup(self, key, refresh):
+        result = (key, (), (), "歌词查询失败", {})
+        try:
+            result = self.load(key, refresh)
+        finally:
+            self.completed.put(result)
+
+    def load(self, key, refresh=False, local_only=False):
         title, artist, album, duration, online = key
-        entries, translation = (), ()
+        entries, translation, timings = (), (), {}
         status = "未找到同步歌词" if online else "暂无本地歌词 · 联网查询未开启"
         try:
-            entries, _ = local_yrc(lyric_path(artist, title, ".yrc"), duration)
+            entries, timings = local_yrc(lyric_path(artist, title, ".yrc"), duration)
             path = lyric_path(artist, title, ".lrc")
             if not entries and path.is_file():
                 entries = parse_lrc(path.read_text(encoding="utf-8-sig"))
             translated_path = lyric_path(artist, title, ".zh.lrc")
             if entries and translated_path.is_file():
                 translation = parse_lrc(translated_path.read_text(encoding="utf-8-sig"))
-            if not entries and online and artist:
-                entries, translation, _ = cached_online_lyrics(title, artist, album, duration, refresh)
+            if not entries and online and artist and not local_only:
+                entries, translation, timings = cached_online_lyrics(title, artist, album, duration, refresh)
         except (OSError, ValueError):
             status = "歌词查询失败" if online else "无法读取本地歌词"
         times = tuple(stamp for stamp, _ in entries)
         lines = align_translation(entries, translation)
-        self.result = key, times, lines, status
+        return key, times, lines, status, timings
 
 
 class LyricAnimation:

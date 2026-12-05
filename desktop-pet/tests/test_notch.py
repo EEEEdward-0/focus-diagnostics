@@ -21,7 +21,14 @@ from desktop_pet.media_cover import (
     transport_hit,
     transport_points,
 )
-from desktop_pet.notch import EXPRESSIONS, HEIGHT, WIDTH, Art, Controls, Face, roll_curtain, roll_frame
+from desktop_pet.notch import (
+    EXPRESSIONS,
+    HEIGHT,
+    WIDTH,
+    Art,
+    Controls,
+    Face,
+)
 from desktop_pet.playback import NOTE_LIFETIME, PREVIEW_BPM, OutputMeter, PlaybackMotion, estimate_bpm
 
 
@@ -90,6 +97,41 @@ def test_playback_progress_draws_in_lower_bar_and_dims_while_paused():
     assert surface.getbbox()[1] == 40 * art.u
     art.draw_playback_progress(surface, 0.25, True)
     assert surface.getpixel(played)[:3] == (98, 120, 138)
+
+
+@pytest.mark.parametrize("scale", [1, 1.25, 2])
+@pytest.mark.parametrize("lyric", ["", "Playing now"])
+def test_playback_notification_keeps_player_pixels_unchanged(scale, lyric):
+    art = Art(scale, cover_space=True, lyric_space=True)
+    face = Face(0)
+    slot = cover_placement(0, 1)
+    cover = Image.new("RGBA", (32, 32), "#7569a4")
+    playback = dict(cover=(cover, slot), playback_progress=0.65, music=(0.5, 0.3), lyric=lyric)
+    plain = art.frame(face, 1, 0, 1, **playback)
+    alpha = Image.frombytes("L", art.size, plain[3::4])
+    content_bottom = alpha.point(lambda value: 255 if value >= 16 else 0).getbbox()[3]
+    boundary = content_bottom * art.size[0] * 4
+    for age in (0.15, 0.5, 1.2, 2.85):
+        notified = art.frame(face, 1, 0, 1, notice=("Windows notification", age), **playback)
+        assert notified[:boundary] == plain[:boundary]
+        notice_alpha = Image.frombytes("L", art.size, notified[3::4])
+        notice_alpha = notice_alpha.crop((0, content_bottom, art.size[0], art.size[1]))
+        visible = notice_alpha.point(lambda value: 255 if value >= 32 else 0).getbbox()
+        assert visible is not None and 0 < visible[1] <= round(9 * scale)
+
+
+def test_lyrics_availability_does_not_change_the_rendered_performance():
+    art = Art(1, cover_space=True, lyric_space=True)
+    face = Face(0)
+    # The final antialiasing pass can sample the edge of the lyric panel.
+    boundary = (HEIGHT - 3) * art.size[0] * 4
+    motion = (1.0, 0.7)
+    playing = art.frame(face, 1, 0, 1, music=motion)
+    silent = art.frame(face, 1, 0, 1)
+    assert playing[:boundary] != silent[:boundary]
+    for line in ("正在查找同步歌词…", "未找到同步歌词", "A synchronized line"):
+        frame = art.frame(face, 1, 0, 1, music=motion, lyric=line)
+        assert frame[:boundary] == playing[:boundary]
 
 
 def test_long_lyric_scroll_reveals_suffix():
@@ -659,32 +701,6 @@ def test_playback_motion_releases_immediately_when_music_session_ends():
     amount, _ = motion.step(0.6, 0.02, 1.0, eligible=False)
     assert not motion.active and motion.note_started is None
     assert 0 < amount < 1
-
-
-def test_curtain_roll_moves_rows_up_and_clears_the_bottom():
-    width = 2
-    top, middle, bottom = (bytes((i, i, i, 255)) * width for i in (40, 80, 120))
-    frame = top + middle + bottom
-    assert roll_frame(frame, width, 0) is frame
-    assert roll_frame(frame, width, 1) == middle + bottom + bytes(len(top))
-    assert roll_frame(frame, width, 3) == bytes(len(frame))
-
-
-def test_curtain_rolls_lyrics_before_the_pill_and_keeps_layers_separate():
-    width = 2
-    row_bytes = width * 4
-    upper = bytes([255]) * row_bytes * 10
-    lower = bytes([120]) * row_bytes * 10
-    frame = upper + lower
-    cut = len(upper)
-    early = roll_curtain(frame, width, 10, 20, 0.22, True)
-    assert early[:cut] == upper and 0 < sum(early[cut:]) < sum(lower)
-    seam = roll_curtain(frame, width, 10, 20, 0.44, True)
-    assert seam == upper + bytes(len(lower))
-    late = roll_curtain(frame, width, 10, 20, 0.72, True)
-    assert late[cut:] == bytes(len(lower)) and 0 < sum(late[:cut]) < sum(upper)
-    assert roll_curtain(frame, width, 10, 20, 1, True) == bytes(len(frame))
-    assert roll_curtain(frame, width, 10, 20, 0, True) is frame
 
 
 @pytest.mark.parametrize("starts_paused", [False, True])

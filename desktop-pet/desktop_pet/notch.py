@@ -8,11 +8,12 @@ import random
 import re
 import sys
 import time
+from collections import deque
 from ctypes import wintypes as win
 from dataclasses import replace
 from functools import lru_cache
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from .lyrics import (
     ANNOTATION_SETTING,
@@ -31,6 +32,7 @@ from .media_cover import (
     transport_points,
 )
 from .monitor import Monitor
+from .notifications import NotificationWatcher, begin_notification_access
 from .playback import NOTE_LIFETIME, PREVIEW_BPM, OutputMeter, PlaybackMotion
 
 TITLE = "DesktopPet"
@@ -40,8 +42,12 @@ HANGUL = re.compile(r"[ᄀ-ᇿ㄰-㆏ꥠ-꥿가-퟿]")
 OPACITY_SETTING = ONLINE_SETTING.with_name("opacity.txt")
 LYRIC_LAYOUT_SETTING = ONLINE_SETTING.with_name("lyrics-layout.txt")
 AUTO_YIELD_DISABLED = ONLINE_SETTING.with_name("auto-yield-disabled.flag")
+NOTIFICATION_SETTING = ONLINE_SETTING.with_name("windows-notifications.flag")
+KARAOKE_SETTING = ONLINE_SETTING.with_name("lyrics-karaoke.flag")
 WIDTH, HEIGHT = 280, 48
 COVER_PADDING = 44
+LYRIC_SURFACE_HEIGHT = 120
+NOTICE_ROW_HEIGHT = 38
 PROGRESS_BOX = (82, 40, 116, 8)
 MONITOR_RIGHT_EDGE = 28
 FOLLOW_SECONDS = 0.43
@@ -231,7 +237,7 @@ class Art:
     def __init__(self, dpi_scale, cover_space=False, lyric_space=False):
         self.u = max(3, math.ceil(dpi_scale * 3))
         self.padding = COVER_PADDING if cover_space else 0
-        self.height = 120 if lyric_space else HEIGHT
+        self.height = LYRIC_SURFACE_HEIGHT + NOTICE_ROW_HEIGHT if lyric_space else HEIGHT
         self.lyric_panel_width = 0
         self.lyric_text_size = 13
         self.size = (round((WIDTH + self.padding * 2) * dpi_scale), round(self.height * dpi_scale))
@@ -265,6 +271,7 @@ class Art:
             self.korean_lyric_font = ImageFont.truetype("malgun.ttf", 13 * self.u)
         except OSError:
             self.korean_lyric_font = self.lyric_font
+        self.notice_fonts = tuple(self.panel_font.font_variant(size=n * self.u) for n in range(11, 15))
 
     def set_lyric_layout(self, panel_width, font_size):
         self.lyric_panel_width = panel_width
@@ -379,17 +386,57 @@ class Art:
 
     def draw_guitar(self, draw, x, y, stroke, amount, scale):
         tinted, point, box = self.instrument_brush(x, y, amount, scale)
-        wood, neck, strings = (tinted(color) for color in ((234, 143, 93), (218, 165, 117), (255, 224, 174)))
-        # 两个相叠的琴身圆瓣，斜琴颈和随输出电平摆动的拨弦手。
-        draw.ellipse(box(-10, -2, 15, 13), fill=wood)
-        draw.ellipse(box(-2, -6, 11, 11), fill=wood)
-        draw.line((point(2, 0), point(20, -10)), fill=neck, width=round(4 * self.u * scale))
-        draw.rounded_rectangle(box(17, -13, 7, 5), radius=self.u * scale, fill=neck)
-        draw.ellipse(box(-1.5, -1.5, 4, 4), fill=tinted((64, 36, 32)))
-        draw.line((point(-5, 4), point(19, -10)), fill=strings, width=round(self.u * scale))
-        hand = tinted((203, 241, 250))
-        draw.ellipse(box(10, -6, 4, 4), fill=hand)
-        draw.ellipse(box(-5 + 2 * stroke, 1 + 5 * stroke, 5, 4), fill=hand)
+        edge = tinted((151, 78, 57))
+        wood = tinted((235, 153, 101))
+        highlight = tinted((255, 186, 124))
+        neck = tinted((178, 113, 80))
+        string = tinted((253, 224, 185))
+        dark = tinted((71, 39, 36))
+        sleeve = tinted((105, 163, 178))
+        hand = tinted((205, 242, 249))
+        finger = tinted((163, 218, 231))
+        unit = max(1, round(self.u * scale))
+        fine = max(1, round(0.38 * self.u * scale))
+
+        draw.ellipse(box(-10.5, -2.5, 15.5, 14.0), fill=edge)
+        draw.ellipse(box(-2.5, -6.4, 12, 12), fill=edge)
+        draw.ellipse(box(-9.3, -2.0, 14.2, 12), fill=wood)
+        draw.ellipse(box(-2.1, -5.7, 10.7, 10.2), fill=wood)
+        draw.arc(box(-8.8, -1.5, 12.8, 10.6), 50, 168, fill=highlight, width=fine)
+        draw.line((point(3.5, 0.1), point(20, -9.5)), fill=neck, width=4 * unit)
+        draw.line((point(3.5, -0.8), point(19.7, -10.2)), fill=highlight, width=fine)
+        draw.polygon([point(17.7, -10.3), point(22.8, -14.0), point(25.3, -10.8),
+                      point(20.1, -7.7)], fill=neck)
+        for peg_x, peg_y in ((20.6, -13.0), (23.0, -14.2), (23.3, -10.0)):
+            draw.ellipse(box(peg_x - 0.65, peg_y - 0.65, 1.3, 1.3), fill=string)
+        for distance in (6.7, 9.7, 12.5, 15.0, 17.3):
+            height = 2.2 - 0.57 * distance
+            draw.line((point(distance - 0.8, height - 1.4), point(distance + 0.8, height + 1.4)),
+                      fill=dark, width=fine)
+        draw.ellipse(box(-2.2, -1.7, 5.2, 5.2), fill=highlight)
+        draw.ellipse(box(-1.6, -1.1, 4.0, 4.0), fill=dark)
+        draw.rounded_rectangle(box(-6.3, 3.1, 3.0, 3.3), radius=fine, fill=dark)
+
+        # 拨弦手横扫弦面，弦在接触位置轻微偏移。
+        sweep = math.copysign(abs(stroke) ** 0.8, stroke)
+        for position in (-0.52, 0, 0.52):
+            draw.line((point(-5, 4.9 + position), point(0.8, 1.0 + position + 0.8 * sweep),
+                       point(21, -10.3 + position)), fill=string, width=fine)
+
+        fret_x = 12.1 + 1.1 * (1 - stroke * stroke)
+        fret_y = 2.2 - 0.57 * fret_x
+        draw.line((point(fret_x + 3.8, fret_y + 3.5), point(fret_x + 0.8, fret_y + 1.1)),
+                  fill=sleeve, width=2 * unit)
+        draw.ellipse(box(fret_x - 1.9, fret_y - 2.4, 4.2, 4.7), fill=hand)
+        draw.line((point(fret_x - 1.3, fret_y - 0.8), point(fret_x, fret_y - 1.5)), fill=finger, width=fine)
+
+        pick_x = -1.9 + 1.6 * sweep
+        pick_y = 0.8 + 4.2 * sweep
+        draw.line((point(pick_x - 4.8, pick_y + 2.1), point(pick_x - 1.0, pick_y + 0.5)),
+                  fill=sleeve, width=2 * unit)
+        draw.ellipse(box(pick_x - 2.7, pick_y - 1.7, 4.8, 3.8), fill=hand)
+        draw.polygon([point(pick_x + 1, pick_y - 0.4), point(pick_x + 2.7, pick_y),
+                      point(pick_x + 1.7, pick_y + 1.5)], fill=highlight)
 
     def draw_mitten(self, draw, box, x, y, side, tinted):
         # 袖口在外侧，拇指朝内，让小尺寸下也能辨认出左右手。
@@ -399,37 +446,74 @@ class Art:
 
     def draw_drums(self, draw, x, y, stroke, amount, scale):
         tinted, point, box = self.instrument_brush(x, y, amount, scale)
-        shell, drumhead, cymbal = (tinted(color) for color in ((215, 91, 120), (246, 194, 196), (255, 199, 91)))
+        shell = tinted((189, 76, 107))
+        shell_light = tinted((235, 112, 136))
+        rim = tinted((151, 167, 187))
+        head = tinted((245, 213, 207))
+        metal = tinted((229, 184, 94))
+        metal_light = tinted((252, 216, 122))
+        wood = tinted((248, 225, 185))
         width = max(1, round(self.u * scale))
-        draw.line((point(20, -8), point(20, 10)), fill=cymbal, width=width)
-        draw.ellipse(box(13, -10 + stroke, 13, 4), fill=cymbal)
-        for cx in (-8, 4):
+        fine = max(1, width // 2)
+        hit = max(0, stroke) ** 2
+        draw.line((point(21, -7), point(21, 11)), fill=rim, width=fine)
+        draw.line((point(18, 11), point(21, 8), point(24, 11)), fill=rim, width=fine)
+        cymbal_shift = 1.5 * hit
+        draw.ellipse(box(15, -8 + cymbal_shift, 12, 3.4 - hit), fill=metal)
+        draw.arc(box(15, -8 + cymbal_shift, 12, 3.4 - hit), 180, 350, fill=metal_light, width=fine)
+        draw.ellipse(box(20.3, -8.5 + cymbal_shift, 1.4, 1.4), fill=metal_light)
+
+        for cx, pressure in ((-8, max(0, -stroke)), (4, 0)):
             draw.rounded_rectangle(box(cx, -3, 10, 8), radius=2 * self.u * scale, fill=shell)
-            draw.ellipse(box(cx, -5, 10, 4), fill=drumhead)
-        draw.ellipse(box(0, 1, 14, 13), fill=shell)
-        draw.ellipse(box(2, 3, 10, 9), fill=drumhead)
-        for side in (-1, 1):
-            strike = side * stroke
-            grip_x, grip_y = 1 + 15 * side, -8 + 3 * strike
-            draw.line((point(grip_x, grip_y), point(3 + 6 * side, -9 + 3.5 * strike)),
-                      fill=tinted((248, 225, 185)), width=width)
+            draw.line((point(cx + 2, 0), point(cx + 2, 4)), fill=shell_light, width=fine)
+            draw.ellipse(box(cx - 0.4, -5, 10.8, 4.5), fill=rim)
+            draw.ellipse(box(cx + 0.5, -4.5 + pressure * 0.5, 9, 3.2 - pressure * 0.45), fill=head)
+            if pressure > 0.55:
+                draw.ellipse(box(cx + 3.2, -3.9, 3.4, 1.5), outline=metal_light, width=fine)
+        draw.ellipse(box(-1, 1, 15, 13), fill=shell_light)
+        draw.ellipse(box(0, 1.7, 13, 11.6), fill=rim)
+        draw.ellipse(box(1.2, 2.8, 10.6, 9.4), fill=tinted((55, 64, 83)))
+        draw.ellipse(box(7.7, 8.4, 2.0, 1.8), fill=tinted((86, 100, 117)))
+
+        for side, target_x, target_y in ((-1, -3, -3.1), (1, 21, -6.6 + cymbal_shift)):
+            pressure = max(0, side * stroke)
+            grip_x = 4 + 14 * side
+            grip_y = -8.2 + 2.2 * pressure
+            tip_y = target_y - 8 * (1 - pressure)
+            draw.line((point(grip_x, grip_y), point(target_x, tip_y)), fill=wood, width=width)
+            draw.ellipse(box(target_x - 0.75, tip_y - 0.65, 1.5, 1.3), fill=wood)
             self.draw_mitten(draw, box, grip_x, grip_y, side, tinted)
 
     def draw_piano(self, draw, x, y, stroke, amount, scale):
-        tinted, _, box = self.instrument_brush(x, y, amount, scale)
-        body, ivory, dark, active = (
-            tinted(color) for color in ((80, 101, 131), (241, 240, 229), (27, 38, 58), (126, 235, 223))
-        )
+        tinted, point, box = self.instrument_brush(x, y, amount, scale)
+        body = tinted((54, 71, 93))
+        edge = tinted((114, 140, 165))
+        dark = tinted((24, 34, 50))
+        hand = tinted((203, 241, 250))
+        inset = max(1, round(self.u * scale / 2))
         draw.rounded_rectangle(box(-10, -5, 33, 17), radius=3 * self.u * scale, fill=body)
+        draw.line((point(-8, -4.1), point(21, -4.1)), fill=edge, width=inset)
         for index in range(7):
             pressure = max(0, -stroke) if index == 1 else max(0, stroke) if index == 5 else 0
-            key = tuple(round(base + (played - base) * pressure) for base, played in zip(ivory, active))
-            draw.rounded_rectangle(box(-8 + 4.2 * index, -3, 3.7, 12),
-                                   radius=self.u * scale / 2, fill=key)
+            key_x = -8 + 4.2 * index
+            dip = 1.2 * pressure
+            key = tinted((round(241 - 29 * pressure), round(240 + 2 * pressure), round(229 + 13 * pressure)))
+            draw.rounded_rectangle(box(key_x, -3 + dip, 3.7, 12 - dip),
+                                   radius=inset, fill=key)
+            draw.rectangle(box(key_x + 0.3, 7.5 + dip * 0.4, 3.1, 1.3),
+                           fill=tinted((183, 191, 192)))
         for index in (0, 1, 3, 4, 5):
-            draw.rectangle(box(-5.5 + 4.2 * index, -3, 2.5, 7), fill=dark)
-        for side in (-1, 1):
-            self.draw_mitten(draw, box, 4.5 + 8.5 * side, -5.2 + 3 * side * stroke, side, tinted)
+            key_x = -5.5 + 4.2 * index
+            draw.rounded_rectangle(box(key_x, -3, 2.5, 7), radius=inset, fill=dark)
+            draw.line((point(key_x + 0.6, -2.2), point(key_x + 0.6, 1.8)), fill=edge, width=inset)
+        for side, key_x in ((-1, -1.9), (1, 14.9)):
+            pressure = max(0, side * stroke)
+            palm_y = -7.1 + 3.0 * pressure
+            self.draw_mitten(draw, box, key_x, palm_y, side, tinted)
+            for offset, length in ((-1.7, 2.4), (0, 3.9), (1.7, 2.9)):
+                reach = length + pressure * (2.6 if offset == 0 else 0.8)
+                draw.rounded_rectangle(box(key_x + offset - 0.6, palm_y + 1, 1.2, reach),
+                                       radius=inset, fill=hand)
 
     def draw_note(self, draw, center_y, age, strength, left=86):
         # 自绘八分音符，字形不依赖系统字体。
@@ -589,7 +673,7 @@ class Art:
         return area, viewport
 
     def draw_lyrics(self, surface, current, previous, transition, progress, popup,
-                    previous_scroll=1.0, reveal=0.0):
+                    previous_scroll=1.0, reveal=0.0, highlight=None):
         weight = 1 - (1 - transition) ** 2 if previous[0] else 1
         travel = ease_unit(transition) if previous[0] else 1
         width = min(284 * self.u, max(map(self.lyric_width, current)))
@@ -621,7 +705,23 @@ class Art:
             span = self.lyric_width(text)
             scroll = progress if active else previous_scroll
             center = (self.lyric_center_x(span, width, scroll), (13 + shift) * self.u)
-            draw.text(center, text, anchor="mm", font=font, fill=(234, 244, 255, alpha))
+            if active and highlight is not None:
+                draw.text(center, text, anchor="mm", font=font, fill=(140, 163, 185, alpha))
+                if highlight > 0:
+                    whole = int(highlight)
+                    advance = font.getlength(text[:whole])
+                    if whole < len(text):
+                        advance += (font.getlength(text[:whole + 1]) - advance) * (highlight - whole)
+                    edge = round(center[0] - span / 2 + advance)
+                    lit = Image.new("RGBA", line.size)
+                    highlight_draw = ImageDraw.Draw(lit)
+                    highlight_draw.text(center, text, anchor="mm", font=font, fill=(131, 233, 246, alpha))
+                    clip = Image.new("L", line.size)
+                    ImageDraw.Draw(clip).rectangle((0, 0, edge, height), fill=255)
+                    lit.putalpha(ImageChops.multiply(lit.getchannel("A"), clip))
+                    line.alpha_composite(lit)
+            else:
+                draw.text(center, text, anchor="mm", font=font, fill=(234, 244, 255, alpha))
             for row, caption in enumerate(filter(None, secondary)):
                 caption_x = self.lyric_center_x(self.lyric_width(caption), width, progress if active else previous_scroll)
                 draw.text((caption_x, (27 + extra + spacing * row + shift) * self.u), caption, anchor="mm",
@@ -631,7 +731,7 @@ class Art:
         eased = ease_unit(popup)
         x = (surface.width - width) // 2
         y = round((50 + 3 * reveal - 17 * (1 - eased)) * self.u)
-        y = min(y, surface.height - height)
+        y = min(y, LYRIC_SURFACE_HEIGHT * self.u - height)
         hidden = max(0, HEIGHT * self.u - y)
         if hidden < height:
             panel = panel.crop((0, hidden, width, height))
@@ -649,11 +749,157 @@ class Art:
         if seekable:
             draw.ellipse(self.box(knob - 2.5, y + 1, 5, 5), fill=dot)
 
+    def draw_audio_wave(self, surface, slot, levels, transport_progress):
+        opacity = slot.opacity * (1 - ease_unit(transport_progress / 0.45))
+        opacity *= ease_unit(max(levels) / 0.07)
+        if opacity <= 0:
+            return
+        width, height = (24, 17) if slot.inset else (36, 24)
+        ink = Image.new("RGBA", (width * self.u, height * self.u))
+        draw = ImageDraw.Draw(ink)
+        for index, level in enumerate(levels):
+            strength = level
+            bar = 2 + (height - 4) * strength
+            if slot.inset:
+                x, y = 2 + 4 * index, (height - bar) / 2
+            else:
+                x, y = 4 + 6 * index, height - 1 - bar
+            draw.rounded_rectangle(self.box(x, y, 2, bar),
+                                   radius=self.u, fill=(135, 225, 235, round((175 + 55 * strength) * opacity)))
+        x = self.padding + slot.x + slot.diameter / 2 + (4 if slot.inset else 2)
+        track_center = PROGRESS_BOX[1] + (PROGRESS_BOX[3] - 1) / 2
+        y = slot.y - height / 2 if slot.inset else track_center + 1 - height
+        surface.alpha_composite(ink, (round(x * self.u), round(y * self.u)))
+
+    def draw_notice(self, image, reveal, monitoring, notice, age, compact=False):
+        closing = ease_unit((age - 2.67) / 0.46)
+        expansion = ease_unit(age / 0.34) * (1 - closing)
+        descent = ease_unit((age - 0.075) / 0.37) * (
+            1 - ease_unit((age - 2.60) / 0.39))
+        visibility = ease_unit((age - 0.12) / 0.34) * (
+            1 - ease_unit((age - 2.59) / 0.27))
+        if not expansion and not descent:
+            return image
+
+        points = self.outline(reveal, monitoring)
+        center = WIDTH * self.u / 2
+        left = min(x for x, _ in points)
+        top = min(y for _, y in points)
+        bottom = max(y for _, y in points)
+        shift = min(33 * self.u, max(0, left - 5 * self.u)) * expansion
+        drop = 0 if compact else min(27, self.height - HEIGHT) * self.u * descent
+        outline = [(x + (-shift if x < center else shift), y) for x, y in points]
+        if drop:
+            radius = 17 * self.u
+            edge = left - shift
+            target_bottom = bottom + drop
+            side_count = len(points) // 2
+            side = []
+            for index in range(side_count):
+                t = index / (side_count - 1)
+                if t < 0.25:
+                    angle = math.pi * (1.5 - 2 * t)
+                    x = edge + radius + radius * math.cos(angle)
+                    y = top + radius + radius * math.sin(angle)
+                elif t > 0.75:
+                    angle = math.pi * (1 - 2 * (t - 0.75))
+                    x = edge + radius + radius * math.cos(angle)
+                    y = target_bottom - radius + radius * math.sin(angle)
+                else:
+                    x = edge
+                    y = top + radius + (target_bottom - top - 2 * radius) * (2 * t - 0.5)
+                side.append((x, y))
+            target = side + [(2 * center - x, y) for x, y in reversed(side)]
+            outline = [(x + (tx - x) * descent,
+                        y + drop * (y - top) / (bottom - top)
+                        + (ty - (y + drop * (y - top) / (bottom - top))) * descent)
+                       for (x, y), (tx, ty) in zip(outline, target, strict=True)]
+        panel_height = max(image.height, math.ceil(max(y for _, y in outline)) + 1)
+        panel = Image.new("RGBA", (image.width, panel_height))
+        draw = ImageDraw.Draw(panel)
+        draw.polygon(outline, fill="#090910")
+        silhouette = panel.getchannel("A")
+        content = image.copy()
+        face_alpha = content.getchannel("A").point(lambda value: round(value * (1 - visibility)))
+        content.putalpha(ImageChops.multiply(face_alpha, silhouette.crop((0, 0, image.width, image.height))))
+        panel.alpha_composite(content)
+        if not visibility:
+            return panel
+
+        y = 24 - 6 * reveal + drop / self.u / 2
+        ink = Image.new("RGBA", panel.size)
+        detail = min(1.0, drop / (27 * self.u))
+        left_edge = min(x for x, _ in outline) / self.u
+        right_edge = max(x for x, _ in outline) / self.u
+        self.draw_notice_content(ink, notice, age, left_edge, right_edge, y, detail, round(255 * visibility))
+        blur = 2.4 * (1 - ease_unit(age / 0.44)) + 1.6 * closing
+        if blur > 0.05:
+            ink = ink.filter(ImageFilter.GaussianBlur(blur * self.u))
+        ink.putalpha(ImageChops.multiply(ink.getchannel("A"), silhouette))
+        panel.alpha_composite(ink)
+        return panel
+
+    def draw_notice_content(self, ink, notice, age, left_edge, right_edge, y, detail, alpha):
+        draw = ImageDraw.Draw(ink)
+        font = self.notice_fonts[round(3 * detail)]
+        tile = 22 + 10 * detail
+        x = left_edge + 19 + 5 * detail
+        gap = 8 + 3 * detail
+        text_x = x + tile + gap
+        available = max(0, right_edge - text_x - 19) * self.u
+
+        source = " ".join(notice.split())
+        text = source[:48]
+        if font.getlength(text) > available or text != source:
+            while text and font.getlength(text + "…") > available:
+                text = text[:-1]
+            text += "…"
+
+        draw.rounded_rectangle(self.box(x, y - tile / 2, tile, tile), radius=round(tile * 0.29 * self.u),
+                               fill=(27, 49, 56, alpha))
+        icon_size = round(tile * self.u)
+        icon = Image.new("RGBA", (icon_size, icon_size))
+        icon_draw = ImageDraw.Draw(icon)
+        center = icon_size / (2 * self.u)
+        bell = 0.77 + 0.23 * detail
+        tint = (144, 226, 220, alpha)
+        icon_draw.arc(self.box(center - 4.5 * bell, center - 7 * bell, 9 * bell, 12 * bell),
+                      180, 360, fill=tint, width=self.u)
+        bell_points = [(-4.5, -1), (-4.5, 2), (-6, 4), (6, 4), (4.5, 2), (4.5, -1)]
+        icon_draw.line([((center + px * bell) * self.u, (center + py * bell) * self.u)
+                        for px, py in bell_points], fill=tint, width=self.u, joint="curve")
+        icon_draw.ellipse(self.box(center - bell, center + 5.5 * bell, 2 * bell, 2 * bell), fill=tint)
+        swing = (age - 0.28) / 0.48
+        if 0 < swing < 1:
+            angle = 16 * math.sin(2 * math.tau * swing) * (1 - swing) ** 1.6
+            icon = icon.rotate(angle, Image.Resampling.BICUBIC,
+                               center=(icon_size / 2, icon_size / 2 - 5 * bell * self.u))
+        ink.alpha_composite(icon, (round(x * self.u), round((y - tile / 2) * self.u)))
+        text_left, text_top, _, text_bottom = font.getbbox(text)
+        draw.text((text_x * self.u - text_left, y * self.u - (text_top + text_bottom) / 2),
+                  text, font=font, fill=(236, 244, 250, alpha))
+
+    def draw_playback_notice(self, surface, notice, age):
+        visibility = ease_unit(age / 0.30) * (1 - ease_unit((age - 2.68) / 0.45))
+        if not visibility:
+            return
+        width, height = round(156 * self.u), round(30 * self.u)
+        card = Image.new("RGBA", (width, height))
+        draw = ImageDraw.Draw(card)
+        draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=10 * self.u, fill="#0e141e")
+        self.draw_notice_content(card, notice, age, 0, width / self.u, 15, 0, 255)
+        card.putalpha(card.getchannel("A").point(lambda value: round(value * visibility)))
+        x = (surface.width - width) // 2
+        bounds = surface.getchannel("A").getbbox()
+        content_bottom = bounds[3] if bounds is not None else HEIGHT * self.u
+        y = content_bottom + round((7 - 4 * (1 - visibility)) * self.u)
+        surface.alpha_composite(card, (x, y))
+
     def frame(self, face, now, idle, openness, controls=None, point=None, music=(0, 0),
               cover=(None, None), note_started=None, metrics=None, lyric="", translation="",
               lyric_transition=(("", ""), 1.0), lyric_progress=0.0,
               transport=None, lyric_popup=1.0, lyric_third="", playback_progress=None, playback_paused=False,
-              hover_detail="", playback_seekable=True):
+              hover_detail="", playback_seekable=True, notice=None, wave_levels=None, lyric_highlight=None):
         reveal = controls.reveal if controls else 0
         image = Image.new("RGBA", (WIDTH * self.u, HEIGHT * self.u))
         draw = ImageDraw.Draw(image)
@@ -787,6 +1033,11 @@ class Art:
                                    fill="#2d4055" if hovered else UI_CONTROL)
             draw.text(((x + width / 2) * self.u, (y + height / 2) * self.u), self.collapse_label,
                       anchor="mm", font=self.panel_font, fill="#e3eff5")
+        separate_notice = (notice is not None and self.padding and self.height > LYRIC_SURFACE_HEIGHT
+                           and (playback_progress is not None or cover[1] is not None or lyric or any(music)))
+        if notice is not None and not separate_notice:
+            title, age = notice
+            image = self.draw_notice(image, reveal, metrics is not None, title, age, compact=bool(lyric))
         if self.padding:
             surface = Image.new("RGBA", ((WIDTH + 2 * self.padding) * self.u, self.height * self.u))
             # 右侧徽标从药丸后方弹出，刘海内的凹位则绘制在面板之上。
@@ -797,6 +1048,10 @@ class Art:
             self.add_cover(surface, artwork, False, point)
             surface.alpha_composite(image, (self.padding * self.u, 0))
             self.add_cover(surface, artwork, True, point)
+            if wave_levels is not None and cover[0] is not None and cover[1] is not None:
+                slot = cover[1]
+                if not slot.inset or metrics is None:
+                    self.draw_audio_wave(surface, slot, wave_levels, transport[2] if transport is not None else 0)
             if transport is not None and cover[0] is not None and cover[1] is not None:
                 self.draw_transport(surface, cover[1], *transport)
             if playback_progress is not None:
@@ -813,7 +1068,9 @@ class Art:
             image = surface
             if lyric and self.height > HEIGHT:
                 self.draw_lyrics(surface, (lyric, translation, lyric_third), *lyric_transition[:2], lyric_progress,
-                                 lyric_popup, *lyric_transition[2:], reveal=reveal)
+                                 lyric_popup, *lyric_transition[2:], reveal=reveal, highlight=lyric_highlight)
+            if separate_notice:
+                self.draw_playback_notice(surface, *notice)
         return image.resize(self.size, Image.Resampling.LANCZOS).convert("RGBa").tobytes("raw", "BGRa")
 
 
@@ -947,27 +1204,6 @@ def overlay_hits(frame, width, height, x, y):
     return 0 <= x < width and 0 <= y < height and frame[(y * width + x) * 4 + 3] > 24
 
 
-def roll_frame(frame, width, rows):
-    offset = min(len(frame), rows * width * 4)
-    if not offset:
-        return frame
-    return frame[offset:] + bytes(offset)
-
-
-def roll_curtain(frame, width, pill_height, visible_height, progress, has_lyric):
-    if not has_lyric or visible_height <= pill_height:
-        return roll_frame(frame, width, round(visible_height * ease_unit(progress)))
-    if progress <= 0:
-        return frame
-    # 两个阶段共用一条可逆时间轴，回卷时先收歌词，展开时顺序相反。
-    cut = pill_height * width * 4
-    lyric_progress = ease_unit(progress / 0.44)
-    pill_progress = ease_unit((progress - 0.44) / 0.56)
-    pill = roll_frame(frame[:cut], width, round(pill_height * pill_progress))
-    lyric = roll_frame(frame[cut:], width, round((visible_height - pill_height) * lyric_progress))
-    return pill + lyric
-
-
 def desktop_scale(screen_width, dpi):
     return min(dpi / 96, screen_width / (WIDTH + 2 * COVER_PADDING))
 
@@ -995,6 +1231,7 @@ def show(seconds, music_enabled, monitoring=False):
     if not hwnd:
         raise ctypes.WinError(ctypes.get_last_error())
     destroy = bind(user, "DestroyWindow", win.BOOL, win.HWND)
+    message_box = bind(user, "MessageBoxW", win.INT, win.HWND, win.LPCWSTR, win.LPCWSTR, win.UINT)
     create_dc = bind(gdi, "CreateCompatibleDC", win.HDC, win.HDC)
     delete_dc = bind(gdi, "DeleteDC", win.BOOL, win.HDC)
     delete_bitmap = bind(gdi, "DeleteObject", win.BOOL, win.HGDIOBJ)
@@ -1054,10 +1291,10 @@ def show(seconds, music_enabled, monitoring=False):
                 (54, "自动避让前台窗口"),
             ], {54} if auto_yield else set())
             add_submenu("歌词", [
-                (6, "显示同步歌词"), (55, "歌词外观…"), (0, None),
+                (6, "显示同步歌词"), (65, "联网查找歌词"), (64, "逐字卡拉 OK"), (55, "歌词外观…"), (0, None),
                 *((action, label) for action, (_, label) in annotations.items()),
                 *([(0, None), (37, "重新匹配当前歌曲")] if covers.timeline is not None else []),
-            ], ({6} if lyrics_on else set())
+            ], ({6} if lyrics_on else set()) | ({64} if karaoke else set()) | ({65} if lyrics_online else set())
                 | {action for action, (value, _) in annotations.items() if value in selected_lyrics})
             add_submenu("表情与演奏", [
                 (4, "跟随音乐播放器演奏"),
@@ -1067,6 +1304,10 @@ def show(seconds, music_enabled, monitoring=False):
             ], {action for action, (name, _) in INSTRUMENTS.items() if name == instrument}
                 | ({4} if music_enabled else set()))
             menu_add(menu, 8 if monitoring else 0, 5, "系统监控")
+            notification_label = (f"Windows 通知 · {notifications.status}" if notifications is not None
+                                  else notification_status or "显示 Windows 通知")
+            add_submenu("通知", [(62, notification_label), (63, "预览通知动效"), (66, "Windows 通知权限设置…")],
+                        {62} if notifications is not None else set())
             if covers.track is not None:
                 menu_add(menu, 0, 31, "打开音乐播放器")
             menu_add(menu, 0x800, 0, None)
@@ -1103,6 +1344,8 @@ def show(seconds, music_enabled, monitoring=False):
     covers = None
     monitor = None
     slider_window = None
+    notifications = None
+    notification_request = None
     opacity_changed = False
     layout_changed = False
     opacity = saved_opacity()
@@ -1120,6 +1363,7 @@ def show(seconds, music_enabled, monitoring=False):
         lyrics = Lyrics()
         lyric_animation = LyricAnimation()
         lyric_popup = LyricPopup()
+        previous_timeline = None
         lyrics_on, lyrics_online = True, ONLINE_SETTING.is_file()
         try:
             saved = ANNOTATION_SETTING.read_text(encoding="utf-8").strip()
@@ -1135,17 +1379,30 @@ def show(seconds, music_enabled, monitoring=False):
         music = PlaybackMotion()
         meter = None
         meter_retry_at = 0
+        wave_levels = deque([0.0] * 5, maxlen=5)
+        wave_sample_at = start
+        wave_level = 0.0
+        wave_reference = 0.04
         previous_frame = start
+        notifications = NotificationWatcher() if NOTIFICATION_SETTING.is_file() else None
+        notification_status = ""
+
+        def start_notifications():
+            try:
+                NOTIFICATION_SETTING.touch()
+            except OSError:
+                pass
+            return NotificationWatcher()
+        karaoke = KARAOKE_SETTING.is_file()
+        notice_title = notice_started = None
         message, pointer = win.MSG(), win.POINT()
         source, destination, size = win.POINT(), win.POINT(left, 0), win.SIZE(width, height)
         display_check_at = start
         auto_yield = not AUTO_YIELD_DISABLED.is_file()
         click_through = False
-        curtain_up = 0.0
-        unrolled_frame = None
-        snapshot_has_lyric = False
-        curtain_travel = 0
-        curtain_hidden = False
+        yield_fade = 0.0
+        overlay_frame = None
+        yield_hidden = False
         yield_until = 0.0
         owner_pid = os.getpid()
         overlap = win.RECT()
@@ -1157,7 +1414,6 @@ def show(seconds, music_enabled, monitoring=False):
             if value != opacity:
                 opacity = value
                 opacity_changed = True
-                blend[2] = round(value * 255 / 100)
 
         def close_slider():
             nonlocal opacity_changed, layout_changed
@@ -1297,9 +1553,8 @@ def show(seconds, music_enabled, monitoring=False):
                             if track is covers.track and action == target and not repeated:
                                 if action == "open":
                                     open_music_client(track.source)
-                                elif now >= due and action in ("previous", "next"):
-                                    if "seek" in covers.actions:
-                                        covers.command("rewind" if action == "previous" else "forward", song)
+                                elif now >= due and action in ("previous", "next") and "seek" in covers.actions:
+                                    covers.command("rewind" if action == "previous" else "forward", song)
                                 elif action in covers.actions:
                                     covers.command(action, song)
                         else:
@@ -1321,8 +1576,59 @@ def show(seconds, music_enabled, monitoring=False):
                             meter_retry_at = 0
                         elif action == 5:
                             monitor = Monitor(time.monotonic()) if monitor is None else None
+                        elif action == 62:
+                            if notifications is not None:
+                                notifications.close()
+                                notifications = None
+                                notification_status = ""
+                                notice_title = notice_started = None
+                                try:
+                                    NOTIFICATION_SETTING.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            elif notification_request is None:
+                                try:
+                                    allowed, notification_request = begin_notification_access()
+                                    if allowed:
+                                        notifications = start_notifications()
+                                    else:
+                                        notification_status = ("正在等待 Windows 授权" if notification_request is not None
+                                                               else "权限未开启 · 点击重试")
+                                except (ImportError, OSError, RuntimeError):
+                                    notification_status = "无法请求权限 · 点击重试"
+                        elif action == 66:
+                            try:
+                                os.startfile("ms-settings:privacy-notifications")
+                            except OSError:
+                                notification_status = "无法打开 Windows 权限设置"
+                        elif action == 63:
+                            notice_title, notice_started = "通知预览", time.monotonic()
                         elif action == 6:
                             lyrics_on = not lyrics_on
+                        elif action == 65:
+                            if lyrics_online:
+                                lyrics_online = False
+                                try:
+                                    ONLINE_SETTING.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            elif message_box(hwnd, "允许把正在播放的歌名、歌手、专辑和曲长发送给歌词来源吗？",
+                                             "联网查找歌词", 0x124) == 6:
+                                lyrics_online = True
+                                lyrics_on = True
+                                try:
+                                    ONLINE_SETTING.touch()
+                                except OSError:
+                                    pass
+                        elif action == 64:
+                            karaoke = not karaoke
+                            try:
+                                if karaoke:
+                                    KARAOKE_SETTING.touch()
+                                else:
+                                    KARAOKE_SETTING.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         elif action in annotations:
                             selected_lyrics.symmetric_difference_update({annotations[action][0]})
                             try:
@@ -1370,14 +1676,22 @@ def show(seconds, music_enabled, monitoring=False):
                         if replacement_art.size != art.size:
                             resize_surface(*replacement_art.size)
                             size = win.SIZE(*replacement_art.size)
-                            unrolled_frame = None
-                        curtain_travel = round(curtain_travel * replacement_art.size[1] / art.size[1])
+                            overlay_frame = None
                         art, scale = replacement_art, current_scale
                     screen_width = current_width
                     left = (screen_width - art.size[0]) // 2
                     destination.x = left
                     controls.press = pressed_cover = pressed_progress = None
                     first = True
+            if notification_request is not None and notification_request.status.name != "STARTED":
+                try:
+                    if notification_request.get_results().name == "ALLOWED":
+                        notifications = start_notifications()
+                    else:
+                        notification_status = "权限未开启 · 点击重试"
+                except (OSError, RuntimeError):
+                    notification_status = "无法请求权限 · 点击重试"
+                notification_request = None
             cursor_pos(ctypes.byref(pointer))
             point = ((pointer.x - left) / scale - art.padding, pointer.y / scale)
             # 在窗口外松开时可能收不到抬键消息，这里同时检查物理按键状态。
@@ -1394,16 +1708,34 @@ def show(seconds, music_enabled, monitoring=False):
             controls.advance(now, point, now - previous_frame)
             if controls.expanded and not was_expanded:
                 face.react(now, "happy")
-            current_song = covers.song
-            music_source = current_song.source if music_enabled and current_song is not None else ""
-            if music_source and meter is None and now >= meter_retry_at:
+            timeline = covers.timeline
+            current_song = timeline if timeline is not None and timeline.rate > 0 else None
+            if timeline is not None and (
+                previous_timeline is None or timeline.identity != previous_timeline.identity
+                or (timeline.rate > 0 and abs(timeline.position_at(now) - previous_timeline.position_at(now)) > 2.0)
+            ):
+                lyric_animation = LyricAnimation()
+                lyric_popup = LyricPopup()
+            previous_timeline = timeline
+            audio_source = current_song.source if current_song is not None else ""
+            sample_audio = audio_source if music_enabled or covers.track is not None else ""
+            if sample_audio and meter is None and now >= meter_retry_at:
                 try:
                     meter = OutputMeter()
                 except (ImportError, OSError):
                     meter_retry_at = now + 5
-            peak = meter.read(now, music_source) if meter else 0
+            peak = meter.read(now, sample_audio) if meter else 0
             dt = min(now - previous_frame, 0.1)
-            motion = music.step(now, dt, peak, eligible=bool(music_source))
+            # 演奏和音量柱复用同一个播放器峰值采样。
+            motion = music.step(now, dt, peak, eligible=music_enabled and bool(audio_source))
+            wave_level += (peak - wave_level) * (1 - math.exp(-dt * (42 if peak > wave_level else 23)))
+            wave_reference += (peak - wave_reference) * (1 - math.exp(-dt / 0.72))
+            if now >= wave_sample_at:
+                wave_sample_at = now + 0.046
+                # 用近期响度作为基准，避免高音量时五根柱子同时顶满。
+                ratio = max(0.001, wave_level) / max(0.018, wave_reference)
+                strength = max(0.0, min(1.0, 0.48 + 0.49 * math.log2(ratio)))
+                wave_levels.append(strength * ease_unit(wave_level / 0.026))
             track_cover = covers.track
             if track_cover is not None:
                 displayed_cover = track_cover
@@ -1418,13 +1750,14 @@ def show(seconds, music_enabled, monitoring=False):
                 slot.hit(point) or (transport_visible and abs(point[0] - slot.x) <= slot.diameter / 2 + 25
                                     and abs(point[1] - slot.y) <= slot.diameter / 2 + 3)
             ))
-            transport_progress = max(0, min(1, transport_progress + dt * (6 if transport_visible else -7)))
+            if pressed_cover is None:
+                transport_progress = max(0, min(1, transport_progress + dt * (6 if transport_visible else -7)))
             slot = transport_cover(resting_slot, transport_progress, roomy=monitor is None)
             previous_frame = now
             idle, openness = face.step(now, point, (WIDTH / 2, 24 - 6 * controls.reveal), music.active)
             cover = displayed_cover.image if displayed_cover else None
             metrics = monitor.read(now) if monitor is not None else None
-            original, translated = lyrics.read(covers.song, now, lyrics_on and bool(selected_lyrics),
+            original, translated = lyrics.read(current_song, now, lyrics_on and bool(selected_lyrics),
                                                lyrics_online)
             progress = lyrics.progress
             if lyrics.showing_line:
@@ -1437,7 +1770,10 @@ def show(seconds, music_enabled, monitoring=False):
                 rows = (original,)
             rows = (rows + ("", "", ""))[:3]
             (lyric, translation, third), popup = lyric_popup.update(rows, dt)
-            timeline = covers.timeline
+            lyric_highlight = (lyrics.highlight if karaoke and "original" in selected_lyrics
+                               and lyric == original else None)
+            if lyric_highlight is not None and lyric:
+                progress = lyric_highlight / len(lyric)
             transition = (*lyric_animation.update((lyric, translation, third), now, progress),
                           lyric_animation.previous_scroll)
             playback_progress = timeline.fraction(now) if timeline is not None else None
@@ -1456,9 +1792,15 @@ def show(seconds, music_enabled, monitoring=False):
             failure = covers.seek_failure
             if failure and timeline is not None and timeline.identity == failure[0] and now < failure[1]:
                 hover_detail = "播放器未能跳转"
-            if auto_yield and not (get_key(0x10) & 0x8000):
-                if unrolled_frame is not None and overlay_hits(
-                    unrolled_frame, size.cx, size.cy, pointer.x - left, pointer.y
+            media_target = (timeline is not None and (
+                (track_cover is not None and (
+                    resting_slot.hit(point) or transport_hit(slot, point, transport_progress, covers.actions) is not None
+                )) or (detail_target == "playback" and "position" in covers.actions)
+            ))
+            bypass_yield = bool(get_key(0x10) & 0x8000) or media_target
+            if auto_yield and not bypass_yield:
+                if overlay_frame is not None and overlay_hits(
+                    overlay_frame, size.cx, size.cy, pointer.x - left, pointer.y
                 ):
                     active = foreground()
                     if (active and active not in (hwnd, shell_window)
@@ -1470,48 +1812,50 @@ def show(seconds, music_enabled, monitoring=False):
             else:
                 yield_until = 0
                 should_yield = False
-            previous_curtain = curtain_up
+            notice = None
+            notice_visible = not should_yield and yield_fade == 0
+            if notice_started is not None:
+                if not notice_visible:
+                    # 避让期间暂停通知的展示计时。
+                    notice_started += min(dt, max(0, now - notice_started))
+                elif now - notice_started >= 3.13:
+                    notice_title = notice_started = None
+            if notice_started is None and notifications is not None and notice_visible:
+                notice_title = notifications.next()
+                if notice_title is not None:
+                    notice_started = now
+            if notice_started is not None:
+                notice = notice_title, now - notice_started
             if should_yield:
-                curtain_up = min(1.0, curtain_up + dt / (0.29 if snapshot_has_lyric else 0.19))
+                yield_fade = min(1.0, yield_fade + dt / 0.18)
             else:
-                curtain_up = max(0.0, curtain_up - dt / (0.34 if snapshot_has_lyric else 0.26))
-            pass_through = should_yield or curtain_up > 0
+                yield_fade = max(0.0, yield_fade - dt / 0.25)
+            pass_through = not bypass_yield and (should_yield or yield_fade > 0)
             if pass_through != click_through:
-                # 点击穿透独立于卷帘动画，在开始避让的这一帧就生效。
+                # 点击穿透独立于淡出，避让开始即生效。
                 set_style(hwnd, -20, normal_style | (0x20 if pass_through else 0))
                 set_pos(hwnd, None, 0, 0, 0, 0, 0x0037)
                 click_through = pass_through
                 if click_through:
                     controls.press = pressed_cover = pressed_progress = None
 
-            # 卷帘期间复用同一帧，避免逐帧重绘歌词进度和封面。
-            needs_frame = unrolled_frame is None or curtain_up == 0
-            if needs_frame:
-                snapshot_has_lyric = bool(lyric)
-                unrolled_frame = art.frame(face, now, idle, openness, controls, point, motion, (cover, slot),
-                                  music.note_started, metrics, lyric, translation, transition, progress,
-                                  (covers.playing, covers.actions, transport_progress)
-                                  if transport_progress else None,
-                                  popup, third, playback_progress, not covers.playing, hover_detail,
-                                  "position" in covers.actions)
-            if ((previous_curtain == 0 and curtain_up > 0)
-                    or (previous_curtain == 1 and curtain_up < 1)
-                    or (needs_frame and curtain_up > 0)):
-                visible_pixels = len(unrolled_frame[3::4].rstrip(b"\0"))
-                curtain_travel = (visible_pixels + size.cx - 1) // size.cx
-
-            if curtain_up == 1:
-                if not curtain_hidden:
+            if yield_fade == 1:
+                if not yield_hidden:
                     show_window(hwnd, 0)
-                    curtain_hidden = True
+                    yield_hidden = True
             else:
-                if curtain_hidden:
+                if yield_hidden:
                     first = True
-                    curtain_hidden = False
-                frame = roll_curtain(unrolled_frame, size.cx, round(HEIGHT * scale), curtain_travel,
-                                     curtain_up, snapshot_has_lyric)
-                ctypes.memmove(pixels, frame, len(frame))
-                # 以带预乘 alpha 的 BGRA 帧交给 Windows 合成器，圆角直接与桌面混合。
+                    yield_hidden = False
+                overlay_frame = art.frame(face, now, idle, openness, controls, point, motion, (cover, slot),
+                                          music.note_started, metrics, lyric, translation, transition, progress,
+                                          (covers.playing, covers.actions, transport_progress)
+                                          if transport_progress else None,
+                                          popup, third, playback_progress, not covers.playing, hover_detail,
+                                          "position" in covers.actions, notice, tuple(wave_levels), lyric_highlight)
+                ctypes.memmove(pixels, overlay_frame, len(overlay_frame))
+                # 用整层透明度淡出，保留每个像素的原始位置。
+                blend[2] = round(opacity * 255 / 100 * (1 - ease_unit(yield_fade)))
                 if not update(hwnd, None, destination, size, dc, source, 0, blend, 2):
                     raise ctypes.WinError(ctypes.get_last_error())
                 if first:
@@ -1520,12 +1864,17 @@ def show(seconds, music_enabled, monitoring=False):
             animating_face = metrics is None and (
                 face.idle_strength > 0.01 or 0.01 < face.sleep_strength < 0.99 or drowsy_yawn(idle) > 0
             )
-            fps = 60 if 0 < curtain_up < 1 else 50 if idle < 1 or animating_face else 30
+            playing_instrument = metrics is None and music.active
+            fps = 60 if notice is not None or playing_instrument or lyric_highlight is not None or 0 < yield_fade < 1 else 50 if idle < 1 or animating_face else 30
             time.sleep(max(0.001, 1 / fps - (time.monotonic() - now)))
     finally:
         if slider_window is not None:
             close_slider()
             slider_window.destroy()
+        if notification_request is not None:
+            notification_request.cancel()
+        if notifications is not None:
+            notifications.close()
         if covers is not None:
             covers.close()
         unregister(hwnd, 1)

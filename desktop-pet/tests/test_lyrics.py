@@ -1,10 +1,51 @@
+import base64
+import json
 from functools import lru_cache
 from io import BytesIO
-from threading import Barrier
+from threading import Barrier, Event
+
+import pytest
 
 from desktop_pet import lyrics
 from desktop_pet.media_cover import PlaybackClock, Song, song_metadata
 from desktop_pet.notch import Art, Face
+
+
+@pytest.fixture(autouse=True)
+def isolate_added_lyric_sources(monkeypatch):
+    monkeypatch.setattr(lyrics, "provider_payload", lambda *args, **kwargs: b'{"code":0}')
+    lyrics.online_lyrics.cache_clear()
+    yield
+    lyrics.online_lyrics.cache_clear()
+
+
+def test_qq_source_checks_duration_and_decodes_the_matching_recording(monkeypatch):
+    def payload(url, referer, **params):
+        if "search_for_qq" in url:
+            return json.dumps({"code": 0, "data": {"song": {"list": [
+                {"songname": "Song", "singer": [{"name": "Artist"}], "albumname": "Studio",
+                 "interval": duration, "songmid": song_id}
+                for duration, song_id in [(210, "wrong"), (180, "correct")]
+            ]}}}).encode()
+        assert params["songmid"] == "correct"
+        return json.dumps({"lyric": base64.b64encode(b"[00:03.50]Opening").decode()}).encode()
+
+    monkeypatch.setattr(lyrics, "provider_payload", payload)
+    track = lyrics.Track("Song", ("Artist",), "Studio", 180)
+    assert lyrics.qq_candidates(track) == [((True, 0), ((3.5, "Opening"),), (), {})]
+
+
+def test_kuwo_source_handles_legacy_search_and_second_timestamps(monkeypatch):
+    def payload(url, referer, **params):
+        if url.endswith("/r.s"):
+            return (b"{'abslist':[{'SONGNAME':'Song&nbsp;', 'ARTIST':'Artist', "
+                    b"'ALBUM':'Studio', 'DURATION':'180', 'MUSICRID':'MUSIC_56'}]}")
+        assert params["musicId"] == "56"
+        return b'{"data":{"lrclist":[{"time":"4.25","lineLyric":"Opening"}]}}'
+
+    monkeypatch.setattr(lyrics, "provider_payload", payload)
+    track = lyrics.Track("Song", ("Artist",), "Studio", 180)
+    assert lyrics.kuwo_candidates(track) == [((True, 0), ((4.25, "Opening"),), (), {})]
 
 
 def test_apple_music_combined_metadata_and_traditional_catalog():
@@ -51,6 +92,30 @@ def test_online_compares_sources_in_parallel(monkeypatch):
     assert lyrics.online_lyrics("Song", "Artist", "Studio", 180) == (((1, "same album"),), (), {})
 
 
+def test_correct_duration_beats_richer_but_misaligned_lyrics(monkeypatch):
+    original = tuple((10.0 + i * 4, f"line number {i}") for i in range(8))
+    shifted = tuple((t + 7, line) for t, line in original)
+    monkeypatch.setattr(lyrics, "lrclib_candidates", lambda _: [((True, -0.1), original, (), {})])
+    monkeypatch.setattr(lyrics, "netease_candidates", lambda _: [
+        ((True, -3.0), shifted, (), {17.0: ((17.0, 18.0, 0, 4),)}),
+    ])
+    assert lyrics.online_lyrics("Duration comparison", "Artist", "Studio", 180)[0] == original
+
+
+def test_cross_source_matching_timestamps_beat_an_unconfirmed_candidate(monkeypatch):
+    original = tuple((12.0 + i * 4, f"distinct lyric {i}") for i in range(8))
+    aligned = tuple((t + 0.15, line) for t, line in original)
+    shifted = tuple((t + 7, line) for t, line in original)
+    impossible = tuple((t + 180, line) for t, line in original)
+    monkeypatch.setattr(lyrics, "lrclib_candidates", lambda _: [
+        ((True, 0), impossible, (), {}),
+        ((True, 0), shifted, (), {19.0: ((19.0, 20.0, 0, 4),)}),
+        ((True, -0.2), original, (), {}),
+    ])
+    monkeypatch.setattr(lyrics, "netease_candidates", lambda _: [((True, -0.3), aligned, (), {})])
+    assert lyrics.online_lyrics("Cross source", "Artist", "Studio", 180)[0] == original
+
+
 def test_align_translation_by_nearby_timestamp_and_skip_duplicate():
     original = ((1.0, "Hello"), (4.0, "廣"), (7.0, "Later"))
     translated = ((1.2, "你好"), (4.0, "广"), (9.0, "稍后"))
@@ -60,6 +125,37 @@ def test_align_translation_by_nearby_timestamp_and_skip_duplicate():
 def test_yrc_can_still_supply_a_synchronized_line():
     lines, timings = lyrics.parse_yrc("[1000,2500](1000,500,0)我(2000,1000,0)等你")
     assert lines == ((1.0, "我等你"),)
+
+
+def test_karaoke_waits_for_each_verified_word_timestamp():
+    text = "一闪 亮晶晶"
+    words = ((1.0, 1.5, 0, 2), (2.0, 2.5, 3, 6))
+    progress = lyrics.timed_lyric_frontier
+    assert progress(words, 0.95, 0.9, 3, text) == 0
+    assert progress(words, 1.25, 0.9, 3, text) == 1
+    assert progress(words, 1.9, 0.9, 3, text) == 2
+    assert progress(words, 2.25, 0.9, 3, text) == 4.5
+    assert progress(words, 3.0, 0.9, 3, text) == 6
+    assert progress(words[:1], 1.25, 0.9, 3, text) is None
+    assert progress(words, 2.25, 0.9, 2.1, text) is None
+    assert progress((), 1.25, 0.9, 3, text) is None
+
+
+def test_online_karaoke_requires_independent_timeline_agreement(monkeypatch):
+    lines = tuple((5.0 + i * 4, f"distinct line {i}") for i in range(8))
+    timings = {stamp: ((stamp, stamp + 1.0, 0, len(text)),) for stamp, text in lines}
+    monkeypatch.setattr(lyrics, "netease_candidates", lambda _: [((True, 0), lines, (), timings)])
+    monkeypatch.setattr(lyrics, "lrclib_candidates", lambda _: [])
+    assert lyrics.online_lyrics("Single source", "Artist", "Album", 60)[2] == {}
+    corroborating = tuple((stamp + 0.1, text) for stamp, text in lines)
+    monkeypatch.setattr(lyrics, "lrclib_candidates", lambda _: [((True, -0.1), corroborating, (), {})])
+    assert lyrics.online_lyrics("Two sources", "Artist", "Album", 60)[2] == timings
+    monkeypatch.setattr(lyrics, "lrclib_candidates", lambda _: [((True, 0), corroborating, (), {})])
+    monkeypatch.setattr(lyrics, "netease_candidates", lambda _: [((True, -0.2), lines, (), timings)])
+    selected, _, matched = lyrics.online_lyrics("Corroborated rich timing", "Artist", "Album", 60)
+    assert selected == corroborating
+    assert matched == {stamp + 0.1: words for stamp, words in timings.items()}
+
 
 
 def test_playback_clock_filters_coarse_reports_and_accepts_seeks():
@@ -105,7 +201,7 @@ def test_japanese_annotation_does_not_change_lyric_timing():
     key = ("Song", "Artist", "Album", 60, False)
     controller.key = key
     lines = (("もういっぱいあるけど", "已经有很多了"), ("Can you give me one last kiss?", "能再吻我一次吗？"))
-    controller.result = (key, (0.0, 4.0), lines, "")
+    controller.result = (key, (0.0, 4.0), lines, "", {})
     assert controller.read(song, 10, True, False) == lines[0]
     assert controller.read(song, 10, True, False, annotation="romaji") == (lines[0][0], "mouippaiarukedo")
     assert controller.read(song, 10, True, False, annotation="off") == (lines[0][0], "")
@@ -170,13 +266,11 @@ def test_successful_match_survives_restart_and_manual_refresh_replaces_it(monkey
     controller.load(key)
     search.cache_clear()
     reopened = lyrics.Lyrics()
-    reopened.load(key)
-    assert reopened.result[2] == (("first match", "译文"),)
+    assert reopened.load(key)[2] == (("first match", "译文"),)
     assert calls == ["first match"]
     reopened.load(key, refresh=True)
     search.cache_clear()
-    controller.load(key)
-    assert controller.result[2] == (("new match", "译文"),)
+    assert controller.load(key)[2] == (("new match", "译文"),)
     assert calls == ["first match", "new match"]
 
 
@@ -237,3 +331,73 @@ def test_with_credit_matches_album_recording_across_localized_guest_names():
     assert track.score(original) == (True, -1)
     assert track.score(lyrics.Track(original.title, ("其他歌手",), original.album, 290)) is None
     assert track.score(lyrics.Track(original.title, original.artists, original.album + " Live", 290)) is None
+
+
+def test_cutting_to_a_new_song_does_not_wait_for_or_display_the_previous_lookup(monkeypatch, tmp_path):
+    monkeypatch.setattr(lyrics, "DIRECTORY", tmp_path)
+    waiting = Event()
+    release = Event()
+    controller = lyrics.Lyrics()
+
+    def search(*args):
+        waiting.set()
+        assert release.wait(3)
+        return ((0.0, "old song"),), (), {}
+
+    monkeypatch.setattr(lyrics, "cached_online_lyrics", search)
+    old = Song("Old", "Artist", "", 60, 2, 10)
+    new = Song("New", "Artist", "", 60, 2, 10)
+    lyrics.lyric_path("Artist", "New", ".lrc").write_text("[00:00.00]new song", encoding="utf-8")
+    try:
+        controller.read(old, 10, True, True)
+        assert waiting.wait(2)
+        old_job = controller.pending[("Old", "Artist", "", 60, True)]
+        controller.read(new, 10, True, True)
+        new_job = controller.pending[("New", "Artist", "", 60, True)]
+        new_job.join(2)
+        assert old_job.is_alive()
+        assert controller.read(new, 10, True, True) == ("new song", "")
+        release.set()
+        old_job.join(2)
+        assert controller.read(new, 10, True, True) == ("new song", "")
+    finally:
+        release.set()
+
+
+def test_partial_outage_does_not_cache_an_empty_match(monkeypatch):
+    attempts = iter((False, True))
+
+    def recovering(_):
+        if not next(attempts):
+            raise TimeoutError("provider temporarily unavailable")
+        return [((True, 0), ((1.0, "recovered lyrics"),), (), {})]
+
+    monkeypatch.setattr(lyrics, "lrclib_candidates", recovering)
+    monkeypatch.setattr(lyrics, "netease_candidates", lambda _: [])
+    track = ("Recovery", "Artist", "Album", 60)
+    with pytest.raises(OSError, match="incomplete"):
+        lyrics.online_lyrics(*track)
+    assert lyrics.online_lyrics(*track)[0] == ((1.0, "recovered lyrics"),)
+
+
+def test_local_lyrics_can_bypass_two_older_network_lookups(monkeypatch, tmp_path):
+    monkeypatch.setattr(lyrics, "DIRECTORY", tmp_path)
+    release = Event()
+
+    def blocked(*_):
+        assert release.wait(3)
+        return (), (), {}
+
+    monkeypatch.setattr(lyrics, "cached_online_lyrics", blocked)
+    controller = lyrics.Lyrics()
+    try:
+        for name in ("A", "B"):
+            controller.read(Song(name, "Artist", "", 60, 2, 10), 10, True, True)
+        lyrics.lyric_path("Artist", "C", ".lrc").write_text("[00:00.00]local lyrics", encoding="utf-8")
+        assert len(controller.pending) == 2
+        assert controller.read(Song("C", "Artist", "", 60, 2, 10), 10, True, True) == ("local lyrics", "")
+        assert all(job.is_alive() for job in controller.pending.values())
+    finally:
+        release.set()
+        for job in controller.pending.values():
+            job.join(2)
