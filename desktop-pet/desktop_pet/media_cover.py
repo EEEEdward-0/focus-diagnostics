@@ -30,6 +30,8 @@ MUSIC_EXECUTABLES = frozenset((
     "foobar2000", "itunes", "kuwo", "kugou", "musicbee", "qqmusic", "spotify", "tidal",
 ))
 MAX_COVER_BYTES = 5 * 1024 * 1024
+MAX_COVER_EDGE = 4096
+MAX_COVER_PIXELS = 2048 ** 2
 PILL_HEIGHT = 40
 
 
@@ -318,8 +320,14 @@ def seek_apple_position(source, fraction=None, delta=0):
 
 
 def decode_cover(data):
+    if not 0 < len(data) <= MAX_COVER_BYTES:
+        return None
     try:
         with Image.open(BytesIO(data)) as image:
+            width, height = image.size
+            if not (0 < width <= MAX_COVER_EDGE and 0 < height <= MAX_COVER_EDGE
+                    and width * height <= MAX_COVER_PIXELS):
+                return None
             tile = ImageOps.fit(image.convert("RGBA"), (128, 128), Image.Resampling.LANCZOS)
         visible = tile.getchannel("A")
         if not visible.getbbox():

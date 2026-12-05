@@ -1,10 +1,24 @@
 """为桌宠的紧凑监控视图采样。"""
 
-import shutil
+import ctypes
 import subprocess
+import sys
+from pathlib import Path
 from threading import Thread
 
 import psutil
+
+
+def nvidia_smi_path():
+    if sys.platform != "win32":
+        return None
+    buffer = ctypes.create_unicode_buffer(32768)
+    count = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    if not 0 < count < len(buffer):
+        return None
+    system_directory = Path(buffer.value).resolve()
+    candidate = (system_directory / "nvidia-smi.exe").resolve()
+    return candidate if candidate.is_relative_to(system_directory) and candidate.is_file() else None
 
 
 def speed(value, decimals=0):
@@ -18,7 +32,7 @@ class Monitor:
     def __init__(self, now):
         self.last = now
         self.network = psutil.net_io_counters()
-        self.gpu_program = shutil.which("nvidia-smi")
+        self.gpu_program = nvidia_smi_path()
         self.gpu_label = "GPU --"
         self.gpu_worker = None
         self.logical_cpus = psutil.cpu_count()

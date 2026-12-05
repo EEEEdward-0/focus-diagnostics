@@ -873,3 +873,20 @@ def test_artwork_is_replaced_when_the_same_track_publishes_a_late_thumbnail(monk
         assert seen[0].image is initial and seen[1].image is updated and seen[1] is seen[2]
 
     asyncio.run(exercise())
+
+
+def test_large_artwork_is_rejected_before_conversion(monkeypatch):
+    class LargeCover:
+        size = (3200, 3200)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def convert(self, *_):
+            pytest.fail("Oversized artwork reached pixel conversion")
+
+    monkeypatch.setattr(Image, "open", lambda *_: LargeCover())
+    assert decode_cover(b"sample") is None

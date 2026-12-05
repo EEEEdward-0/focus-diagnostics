@@ -1,6 +1,6 @@
 # Windows 桌宠
 
-默认显示小药丸。长按或按 Ctrl+Alt+F11 可切换贴屏刘海，Ctrl+Alt+F12 关闭。右键勾选「系统监控」，就能看到第一行的 NVIDIA GPU 占用率和网络速率，以及第二行的 CPU 和内存占用率。↓ 和 ↑ 分别是每秒下载和上传字节数，K、M 和 G 按 1024 进位。鼠标停在读数上可查看详细数值。系统未提供 `nvidia-smi` 或查询失败时，GPU 显示为「--」。每秒仅在监控视图打开时采样。
+默认显示小药丸。长按或按 Ctrl+Alt+F11 可切换贴屏刘海，Ctrl+Alt+F12 关闭。右键勾选「系统监控」，就能看到第一行的 NVIDIA GPU 占用率和网络速率，以及第二行的 CPU 和内存占用率。↓ 和 ↑ 分别是每秒下载和上传字节数，K、M 和 G 按 1024 进位。鼠标停在读数上可查看详细数值。Windows 系统目录未提供 `nvidia-smi.exe` 或查询失败时，GPU 显示为「--」。每秒仅在监控视图打开时采样。
 
 浮层置顶于 Windows 主显示器的上沿中央。运行中更改分辨率、系统缩放或主显示器时，桌宠会重新计算位置与尺寸。
 
@@ -25,14 +25,13 @@ python -m venv .venv
 
 然后双击 `start-pet.cmd`。如果旧版桌宠正在运行，先关闭它以释放全局快捷键。右键菜单里的音乐联动和乐器选择仍可使用。
 
-构建 Windows x64 可执行文件，在 Windows x64 的现有 Python 环境中安装 PyInstaller：
+构建 Windows x64 可执行文件需要 CPython 3.13.15。构建脚本会建立独立的临时环境，并按 `requirements-build.lock` 里的版本和 SHA-256 安装 wheel。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
 .\build-pet.ps1
 ```
 
-产物为 `dist/DesktopPet.exe`。
+产物为 `dist/DesktopPet.exe`。已有受信任的代码签名证书时，可向脚本传入 `-SigningThumbprint` 和 Windows SDK 的 `-SignTool` 绝对路径。脚本会签名、添加可信时间戳并校验结果。
 
 ## 同步歌词
 
